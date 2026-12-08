@@ -1,188 +1,142 @@
-# Pi0-ORCA-Integration
+# orca-hand-real2sim-rl
 
-Closed-loop Vision-Language-Action ($\pi_0$) and hierarchical Reinforcement Learning (`PPO`, `SAC`, `TD3`) control for the 17-DoF ETH ORCA dexterous robotic hand in MuJoCo.
+Calibrated **Dual-Camera & 25-Ray Ultrasonic Sensor Real2Sim** and **Noise-Aware PPO** control for 17-DoF in-hand cube reorientation on the open-source ETH ORCA dexterous robotic hand in MuJoCo.
 
 ---
 
 ## Overview
 
-Pretrained Vision-Language-Action (VLA) foundation models such as Physical Intelligence's $\pi_0$ (`pi0_libero`, `pi0_droid`, `pi0_base`) output low-dimensional 7D action chunks designed for 1-DoF parallel-jaw grippers. Directly applying these predictions to a high-degree-of-freedom, tendon-driven anthropomorphic hand (the 17-DoF ETH ORCA hand) introduces two primary control bottlenecks:
+Reinforcement learning (RL) policies trained in idealized physics simulators assume exact object pose at 100 Hz and often degrade sharply when exposed to real low-cost sensors. On our physical ORCA right-hand test bench, the cube is observed through **two 30 Hz RGB webcams (Brio 100 with AprilTags)** and a **10 Hz palm-mounted HC-SR04 ultrasonic sensor**, all subject to latency, finger occlusion, surface-angle cutoffs, dead zones, and background wall jumps.
 
-1. **Embodiment and Action-Space Mismatch:** Mapping a 1D gripper command or raw 7D Cartesian delta directly to 17 coupled finger and thumb actuators produces uncoordinated joint excursions, finger chattering, and immediate object ejection.
-2. **Contact-Rich In-Hand Manipulation Dynamics:** Tasks such as in-hand cube reorientation require continuous multi-finger gaiting and velocity damping at 100 Hz ($\Delta t = 0.01\text{ s}$), whereas 3B-parameter VLA inference operates at approximately 3.3–3.6 Hz on consumer GPU hardware.
+This repository implements the **Sensor Real2Sim** calibration pipeline, real-vs-sim validation gate, and **10M-step × 3-seed PPO** noise-aware training and evaluation benchmark on the **17-DoF In-Hand Cube Reorientation** task (`OrcaHandRightCubeOrientation` / `scene_right_cube_orientation.xml`):
 
-This repository implements the observation pipeline, 17-DoF in-hand synergy adapters, relative joint-target wrappers, Real2Sim dual-camera + ultrasonic calibration wrappers, and $\pi_0$-integrated + RL (`PPO`, `SAC`, `TD3`) control architecture on the **17-DoF In-Hand Cube Reorientation (`OrcaHandRightCubeOrientation` / `scene_right_cube_orientation.xml`)** benchmark environment:
-
-* **Task Objective:** Using only the 17-DoF ORCA right hand, manipulate a cube inside the palm from a non-solved initial orientation (`down` at $180^\circ$ or `random` across $90^\circ / 180^\circ$ orientations) to align its red face within $15^\circ$ of world-up and hold it stationary ($\|\omega\| \le 1.0\text{ rad/s}$, $\|v\| \le 0.1\text{ m/s}$) for 25 consecutive control steps ($0.25\text{ s}$ at $100\text{ Hz}$) without dropping it.
+* **Task Objective:** Manipulate a cube inside the 17-DoF ORCA right hand from a random non-solved orientation until its red face normal is within $15^\circ$ of world-up and hold it stationary ($\|\omega\| \le 1.0\text{ rad/s}$, $\|v\| \le 0.1\text{ m/s}$) for 25 consecutive steps ($0.25\text{ s}$ at $100\text{ Hz}$) without dropping it.
+* **Sensor Digital Twin:** Calibrated directly from **4,243 synchronized physical bench samples** (10 recordings) collected on the physical ORCA hand (shared team hardware repo: [SEP730-Dexterous-Hand-Simulation](https://github.com/joewukingdom/SEP730-Dexterous-Hand-Simulation)).
+* **Locked-Wrist Setup:** To keep the wrist-mounted ultrasonic sensor aligned with the palm, the wrist is locked with a `0.0°` command (which settles naturally under gravity to `~-9.9°` at `kp = 2.0`, matching the physical `-9.6°` neutral angle), and all final PPO policies are trained from scratch.
 
 | Default Scene View (`default_free`) | Oblique Palmar View (`palm_front`) | Overhead Palmar View (`palm_top`) |
 | :---: | :---: | :---: |
 | ![Default View](assets/cube_reorient_default_cam.png) | ![Palm Front View](assets/cube_reorient_front_cam.png) | ![Palm Top View](assets/cube_reorient_top_cam.png) |
 
-### In-Hand Cube Reorientation Rollout Demonstration (10M-Step SAC Policy)
-![17-DoF In-Hand Cube Reorientation](assets/sac_reorient_demo.gif)
+---
+
+## Sensor Real2Sim Pipeline & Validation Gate
+
+Before RL training, we replaced MuJoCo's idealized state and single-ray rangefinder with a calibrated sensor twin (`orca_vla/real2sim_sensors.py`) running at `0.34 ms/step`:
+
+1. **30 Hz Dual-Camera (AprilTag) Twin:** Top and side Brio 100 raycasting for finger occlusion and tag-angle cutoffs ($\le 68^\circ$), weighted depth fusion + rotation averaging, and measured noise (`4.5 mm / 2.5°` bias, `0.4–1.2 mm / 0.7°` jitter, `0.8–4.0%` occlusion bursts).
+2. **10 Hz 25-Ray Ultrasonic Twin:** `15°` half-angle cone (`1` central ray + `3` rings × `8` rays) modeling specular surface tilt cutoff ($\le 25^\circ$), `+2.9 mm` range offset, `3.2 mm` quantization, `≤ 22 mm` dead zone, and `1.5%` finger-echo survival.
+3. **Outlier Filtering (`70D` Obs):** A **3-tap median filter + 150 mm distance gate** rejects background wall jumps on sensor misses before passing distance + validity features to PPO.
+
+### Real-vs-Sim Validation Gate (6 / 6 PASS)
+
+| Validation Metric | Threshold | Uncalibrated Sim | Calibrated 25-Ray Twin | Status |
+| :--- | :---: | :---: | :---: | :---: |
+| **Valid-Echo Rate Gap (6 datasets)** | $\le 10$ pp | 20–64 pp | **0.0–5.8 pp** | PASS |
+| **Static Distance Bias (Bench / Palm)** | $\le 2.0$ mm | — | **-1.3 mm / +0.53 mm** | PASS |
+| **Dynamic Hand Replays (Valid Echoes)** | Close match | — | **18.6–18.9% sim vs. 14.2–15.3% real** | PASS |
+
+---
+
+## Final 10M × 3-Seed PPO Results (DRAC Nibi Cluster)
+
+All final policies were trained from scratch for **10M timesteps × 3 random seeds** (`9` runs total) with a locked wrist (`0.0°` command, joint-map offsets disabled during RL / replay-only) and evaluated over **200 deterministic episodes per seed** (`600` episodes per configuration; full CSV in [`results/rl_real2sim_ablation_10m_3seed_no_offsets.csv`](results/rl_real2sim_ablation_10m_3seed_no_offsets.csv)):
+
+| Sensing Configuration | Obs Dim | Seed 0 | Seed 1 | Seed 2 | Mean Held Success (± SD) | Cube Drop Rate |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Ideal Baseline (Clean Eval)** | 68D | 50.0% | 20.0% | 84.0% | **51.3 ± 32.0%** | 1.0% |
+| **Ideal Policy → Real Camera Noise (Cross-Eval)** | 68D | 37.5% | 2.0% | 73.0% | **37.5 ± 35.5%** | **11.7%** *(11.7×)* |
+| **Noise-Aware Camera-Only (Retrained)** | 68D | 58.5% | 0.0% | 42.0% | **33.5 ± 30.2%** | 2.0% |
+| **Noise-Aware Camera + Ultrasonic (Retrained)** | **70D** | **47.5%** | **51.0%** | **42.0%** | **46.8 ± 4.5%** *(49.8% latched)* | **1.2%** *(-90%)* |
+
+**Key Findings (Simulation):**
+* **Ideal policies break under real sensor noise:** Cross-evaluating the ideal policy under calibrated camera noise drops success from `51.3%` to `37.5%` and increases cube drops **11.7×** (`1.0% → 11.7%`).
+* **Camera-only retraining is unstable across seeds:** Drops fall to `2.0%`, but Seed 1 collapses to `0.0%` (`30.2 pp` SD).
+* **Adding ultrasonic proximity (`70D`) stabilizes training and safety:** It is the **only** configuration where all `3/3` seeds converged (`42.0%–51.0%`), cutting cross-seed SD nearly **7×** (`35.5 pp → 4.5 pp`) and cutting noisy cube drops by **90%** (`11.7% → 1.2%`).
+* **Scope Note:** These results are validated in MuJoCo under bench-calibrated sensor noise; live closed-loop physical-hand deployment remains future work.
 
 ---
 
 ## Repository Structure
 
 ```text
-Pi0-ORCA-Integration/
+orca-hand-real2sim-rl/
 ├── orca_vla/
-│   ├── __init__.py                 # Package exports
-│   ├── cameras.py                  # Offscreen MuJoCo RGB camera renderer and virtual palmar viewpoints
-│   ├── observations.py             # Multi-camera + proprioceptive observation builders for pi0
-│   ├── actions.py                  # 17-DoF ORCA hand action-space and in-hand synergy adapters
-│   ├── real2sim_sensors.py         # Calibrated dual-camera AprilTag & 25-ray ultrasonic Real2Sim wrappers
-│   └── reorient_expert_trajs.npz   # Reference relative-joint trajectories across canonical cube orientations
+│   ├── real2sim_sensors.py                         # Calibrated dual-camera AprilTag & 25-ray ultrasonic wrappers
+│   ├── actions.py                                  # 17-DoF ORCA relative joint-target & synergy wrappers
+│   ├── observations.py                             # Observation builders (RL & exploratory VLA)
+│   ├── cameras.py                                  # Offscreen MuJoCo RGB camera renderer
+│   └── __init__.py
 ├── scripts/
-│   ├── check_gpu_environment.py    # Hardware, VRAM, and headless EGL rendering verification
-│   ├── run_cube_reorient.py        # Closed-loop runner for 17-DoF in-hand cube reorientation
-│   ├── benchmark_cube_reorient.py  # 5-configuration evaluation & ablation suite for 17-DoF reorientation
-│   ├── train_rl_reorient.py        # Matched multi-core RL trainer (PPO, SAC, TD3)
-│   ├── evaluate_rl_reorient.py     # 200-episode comparative evaluation script for trained RL policies
-│   └── slurm_drac_rl_benchmark.sh  # Slurm job array for 10M-step training on DRAC Nibi CPU cluster
-├── models/
-│   ├── drac_ppo_10M/               # 10M-step DRAC Nibi PPO checkpoint, VecNormalize stats & logs
-│   ├── drac_sac_10M/               # 10M-step DRAC Nibi SAC checkpoint, VecNormalize stats & logs
-│   ├── drac_td3_10M/               # 10M-step DRAC Nibi TD3 checkpoint, VecNormalize stats & logs
-│   └── ppo_cube_reorient.zip       # Baseline Stable-Baselines3 PPO policy for 17-DoF cube reorientation
+│   ├── train_rl_reorient.py                        # Multi-core RL trainer (PPO, SAC, TD3) with Real2Sim flags
+│   ├── evaluate_rl_reorient.py                     # 200-episode deterministic evaluation & cross-evaluation
+│   ├── slurm_drac_rl_benchmark.sh                  # Slurm job array for 10M x 3-seed runs on DRAC Nibi
+│   ├── record_nibi_real2sim_rollouts.py            # Top + side rollout video/GIF recorder for trained policies
+│   ├── benchmark_cube_reorient.py                  # Earlier exploratory pi0 / RL benchmark suite
+│   └── run_cube_reorient.py                        # Single-episode closed-loop rollout runner
 ├── results/
-│   ├── cube_reorient_metrics.csv   # Empirical GPU benchmark & residual/low-level ablation metrics
-│   └── rl_reorient_benchmark.csv   # 200-episode fixed-seed RL evaluation metrics (PPO, SAC, TD3)
-├── tests/
-│   ├── test_action_adapter.py      # Unit tests for 17-DoF ORCA hand bounds and in-hand synergy deltas
-│   ├── test_observations.py        # Unit tests for offscreen rendering and pi0 observation formatting
-│   ├── test_real2sim_sensors.py    # Unit tests for ultrasonic dead-zone, 30 Hz camera hold, and Slurm LF
-│   └── test_hybrid_reorient.py     # Closed-loop integration test for 17-DoF cube reorientation and 25-step hold
+│   ├── rl_real2sim_ablation_10m_3seed_no_offsets.csv # Final 10M x 3-seed PPO benchmark CSV (report & slides)
+│   ├── rl_real2sim_ablation_10m_3seed.csv          # Earlier 10M x 3-seed ablation CSV
+│   ├── rl_reorient_benchmark.csv                   # Earlier free-wrist PPO / SAC / TD3 comparison
+│   └── cube_reorient_metrics.csv                   # Earlier exploratory pi0 GPU latency & ablation metrics
 ├── docs/
-│   ├── ARCHITECTURE.md             # Technical specification of the observation, action, and hybrid RL layers
-│   ├── BENCHMARKS.md               # Full experimental protocol, hardware profile, and failure analysis
-│   ├── DRAC_CLUSTER_GUIDE.md       # Instructions for 10M-step RL training on the DRAC Nibi cluster
-│   └── REAL2SIM_SENSOR_CALIBRATION.md # Dual-camera AprilTag & 25-ray ultrasonic Real2Sim calibration
+│   ├── REAL2SIM_SENSOR_CALIBRATION.md              # Sensor calibration, 25-ray cone & validation gate notes
+│   ├── DRAC_CLUSTER_GUIDE.md                       # DRAC Nibi Slurm training instructions
+│   ├── ARCHITECTURE.md                             # Wrapper & control architecture documentation
+│   └── BENCHMARKS.md                               # Experimental protocol & earlier exploratory benchmarks
+├── tests/
+│   ├── test_real2sim_sensors.py                    # Unit tests for 25-ray ultrasonic, dead zone, 30 Hz camera hold
+│   ├── test_action_adapter.py                      # Unit tests for 17-DoF joint bounds & relative actions
+│   ├── test_observations.py                        # Unit tests for observation formatting & rendering
+│   └── test_hybrid_reorient.py                     # Integration test for 17-DoF reorientation & 25-step hold
 └── pyproject.toml
 ```
 
 ---
 
-## System Requirements and Hardware Profile
+## Installation & Quickstart
 
-All experiments in this repository were developed and verified on an 8 GB consumer laptop GPU running under Ubuntu 22.04 (WSL2):
-
-* **GPU:** NVIDIA GeForce RTX 4070 Laptop GPU (`8,188 MiB` GDDR6 VRAM)
-* **Precision & XLA Configuration:** `bfloat16` via JAX XLA JIT with on-demand platform memory allocation (`XLA_PYTHON_CLIENT_PREALLOCATE=false`, `XLA_PYTHON_CLIENT_ALLOCATOR=platform`)
-* **Active VRAM Footprint:** `6,317 MiB` after loading the 3B-parameter $\pi_0$ checkpoint; `6,341 MiB` (`80.4%` of total VRAM including driver overhead) during active closed-loop inference alongside MuJoCo `224x224` offscreen EGL rendering
-* **Inference Latency:** `~287–303 ms` per 50-step flow-matching action chunk (`~3.3–3.5 Hz`), after a one-time XLA JIT compilation warmup of `~32.8 s` on step 0
-
----
-
-## Installation and Setup
-
-### 1. Clone the Repository and Configure the Simulation Environment
-
-This package interfaces with the `orca_sim` MuJoCo simulation package (`OrcaHandRightCubeOrientation`) and the [openpi](https://github.com/Physical-Intelligence/openpi) runtime:
+### 1. Clone and Install
 
 ```bash
-git clone https://github.com/gulserenfedakar/Pi0-ORCA-Integration.git ~/Pi0-ORCA-Integration
-cd ~/Pi0-ORCA-Integration
-```
-
-Set `ORCA_SIM_ROOT` to point to your local `orca_sim` MuJoCo simulation directory if it is not installed in your Python environment:
-
-```bash
+git clone https://github.com/gulserenfedakar/orca-hand-real2sim-rl.git
+cd orca-hand-real2sim-rl
 export ORCA_SIM_ROOT=/path/to/orca-hand-simulation
+pip install -e .
 ```
 
-### 2. Install Package and Dependencies
-
-Inside your `openpi` virtual environment (Python 3.11+ with JAX CUDA and MuJoCo 3.2+):
-
-```bash
-uv pip install --no-deps stable-baselines3
-uv pip install -e .
-```
-
-### 3. Verify GPU and Offscreen Rendering
-
-```bash
-python scripts/check_gpu_environment.py
-```
-
-### 4. Run the Automated Test Suite
+### 2. Run Unit & Integration Tests
 
 ```bash
 pytest -v
 ```
 
----
-
-## Running Closed-Loop Control and Benchmarks
-
-Run a single closed-loop episode on `OrcaHandRightCubeOrientation` (`scene_right_cube_orientation.xml`):
+### 3. Train & Evaluate Noise-Aware PPO Policies
 
 ```bash
-# Integrated pi0 + 10M-step PPO low-level policy (no scripted trajectories, zero residual)
-python scripts/run_cube_reorient.py --mode pi0_rl_hybrid --low-level ppo_10m --residual-scale 0.0 --init random --seed 0
+# Train 70D Camera + 25-Ray Ultrasonic PPO (locked wrist, from scratch)
+python scripts/train_rl_reorient.py --algo ppo --timesteps 10000000 --seed 0 --lock-wrist --real2sim-noise --use-ultrasonic
 
-# Integrated pi0 + scripted low-level skills (with --residual-scale 0.0 ablation)
-python scripts/run_cube_reorient.py --mode pi0_rl_hybrid --low-level scripted --residual-scale 0.0 --init down --seed 7
-
-# Standalone pi0 with RelativeJointTargetAction and 17-DoF in-hand synergy
-python scripts/run_cube_reorient.py --mode synergy_reorient --init random --seed 0
-
-# Standalone pi0 with naive direct 17-DoF joint mapping
-python scripts/run_cube_reorient.py --mode direct_17dof --init down --seed 0
+# Evaluate over 200 deterministic episodes
+python scripts/evaluate_rl_reorient.py --episodes 200
 ```
 
-Reproduce the 5-configuration in-hand cube reorientation GPU benchmark (`results/cube_reorient_metrics.csv`):
-
-```bash
-python scripts/benchmark_cube_reorient.py
-```
+For multi-seed cluster runs on DRAC Nibi, see [`scripts/slurm_drac_rl_benchmark.sh`](scripts/slurm_drac_rl_benchmark.sh) and [`docs/DRAC_CLUSTER_GUIDE.md`](docs/DRAC_CLUSTER_GUIDE.md).
 
 ---
 
-## Experimental Results Summary
+## Note on Earlier Exploratory Work ($\pi_0$ VLA & Multi-Algorithm RL)
 
-Task criterion: rotate the cube from a non-solved initial orientation (`down` at $180^\circ$ or `random` across $90^\circ / 180^\circ$ axis-aligned orientations) until the red face normal is within $15^\circ$ of world-up, and maintain that orientation with low angular/linear velocity for 25 consecutive control steps ($0.25\text{ s}$ at $100\text{ Hz}$) without dropping the cube.
-
-| Evaluation Configuration | Camera | Trials | Inference Latency (ms) | E2E Step Latency (ms) | Goal Align ($<15^\circ$) | Mean Hold Streak (/25) | Held Task Success (%) | Cube Drop Rate (%) | Min Angle ($^\circ$) | Final Angle ($^\circ$) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1. Standalone $\pi_0$ — Naive Direct Mapping** | `palm_front` | 10 | 289.18 | 424.04 | 0.0% | 0.0 | **0.0%** | 100.0% | 25.76° | 25.76° *(Drop)* |
-| **2. Standalone $\pi_0$ — Relative + 17-DoF Synergy** | `palm_front` | 10 | 290.06 | 432.26 | 0.0% | 0.0 | **0.0%** | 0.0% | 89.37° | 97.06° |
-| **3. $\pi_0$ Integrated + Scripted Skills (5 Starts, Res=0.1)** | `palm_front` | 5 | 278.85 | 403.36 | 100.0% | 20.6 | **80.0%** | 20.0% | 7.25° | 19.01° |
-| **4. $\pi_0$ Integrated + Scripted Skills (Zero-Res Ablation, Res=0.0)** | `palm_front` | 5 | 274.11 | 397.11 | 100.0% | 20.6 | **80.0%** | 20.0% | 7.34° | 38.13° *(11.68° kept)* |
-| **5. $\pi_0$ Integrated + 10M-Step PPO Policy (No Scripted Trajs, Res=0.0)** | `palm_front` | 10 | 300.03 | 465.98 | 80.0% | 19.5 | **70.0%** | 0.0% | 17.32° | 18.30° *(8.55° aligned)* |
-
-> **Residual & Low-Level Ablation Note (Configs 3–5):** Setting $\pi_0$'s residual to zero (`--residual-scale 0.0`, Config 4) yields identical task success (`80.0%`, `20.6/25` hold streak across the 5 canonical starts) to Config 3 (`--residual-scale 0.1`), confirming that in `scripted` mode, $\pi_0$ is integrated into the closed-loop visual inference pipeline (`~274–290 ms`) while the 100 Hz low-level skills perform the physical finger gaiting. Replacing the scripted trajectories entirely with our trained 10M-step `PPO` policy (`--low-level ppo_10m`, Config 5) achieves **`70.0%` held success (`80.0%` goal alignment, `0.0%` drops)** across the 10 GPU trials (and **`67.0%` pure / `79.0%` latched held success** over 200 fixed seeds in Part B).
-
-### Matched Multi-Algorithm RL Benchmark (DRAC `Nibi` Cluster — 200 Fixed Seeds `20000–20199`)
-
-| RL Algorithm | Action Mode | Episodes (`init=random`) | Policy Latency (ms) | Goal Align ($<15^\circ$) | `EvalCallback` (Best / Peak) | Mean Hold Streak (/25) | Held Success (Pure RL / +Latch) | Cube Drop Rate (%) | Min Angle (All / Aligned) | Final Angle (All / Aligned) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **PPO** (`drac_ppo_10M`) | `relative` | 200 | 0.214 | **84.0%** | 80.0% / **95.0%** | **18.6** | **67.0% / 79.0%** | **0.0%** | **16.45°** *(8.75°)* | **19.20°** *(11.45°)* |
-| **SAC** (`drac_sac_10M`) | `relative` | 200 | 0.257 | 72.5% | **90.0% / 90.0%** | 16.6 | **64.5% / 69.5%** | **0.0%** | 20.58° *(6.89°)* | 24.58° *(8.84°)* |
-| **TD3** (`drac_td3_10M`) | `relative` | 200 | **0.184** | 38.5% | 70.0% / 70.0% | 8.4 | 33.5% / 33.5% | 4.5% | 47.19° *(5.84°)* | 55.78° *(12.29°)* |
-
-### Hardware-Aligned & Calibrated Real2Sim Ablation (DRAC `Nibi` — 200 Fixed Seeds `20000–20199`)
-
-Locking the wrist (`right_wrist = 0.0 rad`) to stabilize the palm-mounted ultrasonic sensor and enforcing physical thumb/finger joint ROM limits (`t-mcp` $\in [-5^\circ, +40^\circ]$) yields **`92.5%` held success (`96.0%` goal alignment, `3.5%` drop)** under ideal sensing. Adding empirically calibrated 30 Hz dual-camera AprilTag noise (`0.4 mm` / `0.7°` jitter, `4.5 mm` / `2.5°` bias, occlusion bursts) and 10 Hz 25-ray conical ultrasonic sensing quantifies the Sim-to-Real sensor gap (`62.0%–65.0%` held/latched for 68D camera-only PPO; `55.5%` held with `11.54°` aligned hold precision for 70D camera + ultrasonic PPO):
-
-| Configuration | Steps | Obs Dim | Wrist Locked + Real ROMs | Real2Sim Sensor Noise | Policy Latency (ms) | Goal Align ($<15^\circ$) | Held / Latched Success (%) | Cube Drop Rate (%) | Final Angle (All / Aligned) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **PPO Ideal Locked-Wrist** | 5M | 68D | ✅ | ❌ | 0.301 | **96.0%** | **92.5% / 92.5%** | **3.5%** | **14.76°** *(14.21°)* |
-| **PPO Real2Sim Dual-Camera** | 10M | 68D | ✅ | ✅ (30 Hz Cam) | 0.299 | **83.5%** | **62.0% / 65.0%** | 9.0% | 31.72° *(20.23°)* |
-| **PPO Real2Sim Cam + 25-Ray Ultrasonic** | 10M | 70D | ✅ | ✅ (Cam + US) | 0.299 | 63.0% | **55.5% / 55.5%** | 9.0% | 32.26° *(**11.54°**)* |
+Earlier in the project, we also explored integrating Physical Intelligence's $\pi_0$ Vision-Language-Action (VLA) model (`scripts/run_cube_reorient.py`, `scripts/benchmark_cube_reorient.py`) and compared free-wrist `PPO`, `SAC`, and `TD3` baselines (`results/rl_reorient_benchmark.csv`). Because 3B-parameter VLA inference (`~287–303 ms/chunk`, `~3.3–3.5 Hz` on an RTX 4070 Laptop GPU) was too slow for 100 Hz contact-rich in-hand control, we kept VLA integration as future work and focused our final experiments on calibrated Sensor Real2Sim + noise-aware PPO. Those exploratory scripts and logs remain in the repository for reference.
 
 ---
 
 ## Documentation
 
-* [Comprehensive Benchmark & Cluster Report (`docs/FINAL_BENCHMARK_AND_CLUSTER_REPORT.md`)](docs/FINAL_BENCHMARK_AND_CLUSTER_REPORT.md)
-* [Real2Sim Sensor Calibration & Hardware-Aligned RL (`docs/REAL2SIM_SENSOR_CALIBRATION.md`)](docs/REAL2SIM_SENSOR_CALIBRATION.md)
-* [System Architecture & Control Design (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)
-* [Benchmark Protocol & Failure Analysis (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md)
+* [Real2Sim Sensor Calibration & Validation (`docs/REAL2SIM_SENSOR_CALIBRATION.md`)](docs/REAL2SIM_SENSOR_CALIBRATION.md)
 * [DRAC Nibi Cluster RL Training Guide (`docs/DRAC_CLUSTER_GUIDE.md`)](docs/DRAC_CLUSTER_GUIDE.md)
+* [System Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)
+* [Benchmark Protocol & Exploratory Analysis (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md)
 
 ## License
 
